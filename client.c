@@ -3,6 +3,7 @@
 #include <GL/gl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wayland-egl-core.h>
 
 #include "client-wayland.h"
 #include "client.h"
@@ -108,6 +109,7 @@ main()
     cs->egl_context         = NULL;
     cs->egl_surface         = NULL;
 
+
     cs->wl = init_wayland();
     if (!cs->wl)
         goto end;
@@ -135,6 +137,16 @@ main()
 end:
     ret *= -1;
 
+    if (cs->egl_context)
+        eglDestroyContext(cs->egl_display, cs->egl_context);
+    if (cs->egl_surface)
+        eglDestroySurface(cs->egl_display, cs->egl_surface);
+    if (cs->egl_display)
+        eglTerminate(cs->egl_display);
+    if (cs->wl->wl_egl_window)
+        wl_egl_window_destroy(cs->wl->wl_egl_window);
+    if (cs->wl)
+        free_wayland(cs->wl);
     if (cs)
         free(cs);
     return ret;

@@ -21,6 +21,9 @@ struct client_wayland_state
     bool should_close;
 };
 
+void
+free_wayland(struct client_wayland_state* cws);
+
 struct client_wayland_state*
 init_wayland();
 

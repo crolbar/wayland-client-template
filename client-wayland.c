@@ -8,6 +8,27 @@
 #include <wayland-client-protocol.h>
 #include <wayland-egl-core.h>
 
+void
+free_wayland(struct client_wayland_state* cws)
+{
+    if (cws->xdg_toplevel)
+        xdg_toplevel_destroy(cws->xdg_toplevel);
+    if (cws->xdg_surface)
+        xdg_surface_destroy(cws->xdg_surface);
+    if (cws->wl_surface)
+        wl_surface_destroy(cws->wl_surface);
+    if (cws->xdg_wm_base)
+        xdg_wm_base_destroy(cws->xdg_wm_base);
+    if (cws->wl_compositor)
+        wl_compositor_destroy(cws->wl_compositor);
+    if (cws->wl_registry)
+        wl_registry_destroy(cws->wl_registry);
+    if (cws->wl_display)
+        wl_display_disconnect(cws->wl_display);
+    if (cws)
+        free(cws);
+}
+
 /* ======== wl_registry ======== */
 
 void
@@ -87,7 +108,7 @@ xdg_toplevel_close(void* data, struct xdg_toplevel* xdg_toplevel)
 {
     (void)xdg_toplevel;
     struct client_wayland_state* cws = data;
-    cws->should_close = true;
+    cws->should_close                = true;
 }
 
 void
@@ -121,6 +142,7 @@ init_wayland()
     cws->xdg_wm_base   = NULL;
     cws->xdg_surface   = NULL;
     cws->xdg_toplevel  = NULL;
+    cws->wl_egl_window = NULL;
     cws->width         = 300;
     cws->height        = 300;
     cws->should_close  = false;
@@ -157,23 +179,12 @@ init_wayland()
     cws->xdg_toplevel = xdg_surface_get_toplevel(cws->xdg_surface);
     xdg_toplevel_add_listener(cws->xdg_toplevel, &xdg_toplevel_listener, cws);
 
+    xdg_toplevel_set_title(cws->xdg_toplevel, "client-wayland");
+
     wl_surface_commit(cws->wl_surface);
 
     return cws;
 fail:
-    if (cws->xdg_surface)
-        xdg_surface_destroy(cws->xdg_surface);
-    if (cws->xdg_toplevel)
-        xdg_toplevel_destroy(cws->xdg_toplevel);
-    if (cws->wl_compositor)
-        wl_compositor_destroy(cws->wl_compositor);
-    if (cws->xdg_wm_base)
-        xdg_wm_base_destroy(cws->xdg_wm_base);
-    if (cws->wl_registry)
-        wl_registry_destroy(cws->wl_registry);
-    if (cws->wl_display)
-        wl_display_disconnect(cws->wl_display);
-    if (cws)
-        free(cws);
+    free_wayland(cws);
     return NULL;
 }
