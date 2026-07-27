@@ -1,9 +1,9 @@
 #include "client-wayland.h"
 #include "client.h"
+#include "image.h"
 #include "linux-dmabuf-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <fcntl.h>
-#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +48,7 @@ wl_registry_global(void*               data,
     struct client_wayland_state* cws = data;
     if (strcmp(interface, "wl_compositor") == 0) {
         cws->wl_compositor =
-          wl_registry_bind(wl_registry, name, &wl_compositor_interface, 1);
+          wl_registry_bind(wl_registry, name, &wl_compositor_interface, 3);
 
     } else if (strcmp(interface, "xdg_wm_base") == 0) {
         cws->xdg_wm_base =
@@ -216,27 +216,26 @@ feedback_tranche_formats(void*                                data,
                          struct wl_array*                     indices)
 {
     (void)feedback;
-    struct client_wayland_state* cws = data;
+    (void)data;
+    // struct client_wayland_state* cws = data;
 
-    uint16_t* idx;
+    // uint16_t* idx;
+    // printf("formats:\n");
+    // wl_array_for_each(idx, indices)
+    // {
+    //     if (*idx >= cws->table_size / sizeof(*cws->entries)) {
+    //         printf("  invalid index %u\n", *idx);
+    //         continue;
+    //     }
 
-    printf("formats:\n");
+    //     struct zwp_linux_dmabuf_feedback_v1_table_entry* e =
+    //       &cws->entries[*idx];
 
-    wl_array_for_each(idx, indices)
-    {
-        if (*idx >= cws->table_size / sizeof(*cws->entries)) {
-            printf("  invalid index %u\n", *idx);
-            continue;
-        }
-
-        struct zwp_linux_dmabuf_feedback_v1_table_entry* e =
-          &cws->entries[*idx];
-
-        printf("  index=%u format=0x%08x modifier=0x%016" PRIx64 "\n",
-               *idx,
-               e->format,
-               e->modifier);
-    }
+    //     printf("  index=%u format=0x%08x modifier=0x%016" PRIx64 "\n",
+    //            *idx,
+    //            e->format,
+    //            e->modifier);
+    // }
 }
 
 static void
@@ -278,9 +277,13 @@ init_wayland()
     cws->zwp_linux_dmabuf          = NULL;
     cws->zwp_linux_dmabuf_feedback = NULL;
     cws->wl_egl_window             = NULL;
-    cws->width                     = 300;
-    cws->height                    = 300;
-    cws->should_close              = false;
+    // cws->width                     = 1920;
+    // cws->height                    = 1080;
+    // cws->width                     = 3840;
+    // cws->height                    = 2160;
+    cws->width        = gimp_image.width;
+    cws->height       = gimp_image.height;
+    cws->should_close = false;
 
     cws->wl_display = wl_display_connect(NULL);
     if (!cws->wl_display) {

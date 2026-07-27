@@ -1,23 +1,120 @@
+#include "client-wayland.h"
+#include "client.h"
+#include "image.h"
+#include "linux-dmabuf-client-protocol.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GL/gl.h>
+#include <GLES2/gl2ext.h>
 #include <GLES3/gl3.h>
+#include <GLES3/gl3ext.h>
 #include <assert.h>
 #include <drm/drm_fourcc.h>
-#include <errno.h>
+#include <errno.h> // IWYU pragma: keep
 #include <fcntl.h>
 #include <gbm.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client-protocol.h>
 #include <xf86drm.h>
 
-#include "client-wayland.h"
-#include "client.h"
-#include "linux-dmabuf-client-protocol.h"
+static GLuint vao         = 0;
+static GLuint program     = 0;
+static GLuint texture_loc = 0;
+static GLuint pos         = 0;
+
+static const char* vertex_shader_src = "\
+#version 300 es\n\
+precision highp float;\n\
+in vec2 pos;\n\
+out vec2 v_uv;\n\
+void main() {\n\
+    vec2 p = pos * mat2(1, 0.5, 0.5, 1);\n\
+    gl_Position = vec4(max(vec2(-1, -1), min(vec2(1, 1), p)), 0.0, 1.0);\n\
+    v_uv = (pos + 1.0) / 2.0;\n\
+}";
+
+static const char* fragment_shader_src = "\
+#version 300 es\n\
+precision highp float;\n\
+uniform sampler2D u_texture;\n\
+in vec2 v_uv;\n\
+out vec4 frag_color;\n\
+void main(){\n\
+   frag_color = texture(u_texture, v_uv);\n\
+}";
+
+static GLuint
+compile_shader(GLenum type, const char* src)
+{
+    GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &src, NULL);
+    glCompileShader(shader);
+
+    GLint ok = 0;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+        printf("shader compile error: %s\n", log);
+        glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+int
+gl_setup()
+{
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex_shader_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment_shader_src);
+
+    program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+
+    glDetachShader(program, vs);
+    glDetachShader(program, fs);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint ok;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (ok == GL_FALSE)
+        return 0;
+
+    texture_loc = glGetAttribLocation(program, "u_texture");
+    pos         = glGetAttribLocation(program, "pos");
+
+    const float vertices[] = {
+        -1, -1, // top left
+        1,  -1, // top right
+        -1, 1,  // btm left
+        1,  1,  // btm right
+
+        // -1, -1,  // top left
+        // 0.5,  -0.5,  // top right
+        // -0.5, 0.5, // btm left
+        // 1,  1, // btm right
+    };
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+
+    GLuint vbo;
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+
+    glEnableVertexAttribArray(pos);
+    glVertexAttribPointer(pos, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+
+    glBindVertexArray(0);
+
+    return 0;
+}
 
 void
 render(int width, int height)
@@ -25,6 +122,60 @@ render(int width, int height)
     glViewport(0, 0, width, height);
     glClearColor(0x06 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(program);
+
+    GLuint tex, fbo;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glTexImage2D(GL_TEXTURE_2D,
+                 0,
+                 GL_RGBA,
+                 gimp_image.width,
+                 gimp_image.height,
+                 0,
+                 GL_RGBA,
+                 GL_UNSIGNED_BYTE,
+                 gimp_image.pixel_data);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(texture_loc, 0);
+
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+
+    // // glTexSubImage2D(GL_TEXTURE_2D,
+    // //                 0,
+    // //                 0,
+    // //                 0,
+    // //                 gimp_image.width,
+    // //                 gimp_image.height,
+    // //                 GL_RGBA,
+    // //                 GL_UNSIGNED_BYTE,
+    // //                 gimp_image.pixel_data);
+
+    // glGenFramebuffers(1, &fbo);
+    // glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    // glFramebufferTexture2D(
+    //   GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+
+    // glBlitFramebuffer(0,
+    //                   0,
+    //                   gimp_image.width,
+    //                   gimp_image.height, // src rect
+    //                   0,
+    //                   0,
+    //                   width,
+    //                   height, // dst rect (can differ = scaling!)
+    //                   GL_COLOR_BUFFER_BIT,
+    //                   GL_LINEAR);
 }
 
 int
@@ -114,7 +265,7 @@ init_egl(struct client_state* cs)
     struct gbm_bo* bo = gbm_bo_create(gbm_dev,
                                       cs->wl->width,
                                       cs->wl->height,
-                                      GBM_FORMAT_XRGB8888,
+                                      GBM_FORMAT_ARGB8888,
                                       GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
     if (!bo) {
         printf("failed creating gbm bo\n");
@@ -122,7 +273,6 @@ init_egl(struct client_state* cs)
     }
 
     // dmabuf
-    struct wl_buffer* wl_buffer;
     {
         struct zwp_linux_buffer_params_v1* params =
           zwp_linux_dmabuf_v1_create_params(cs->wl->zwp_linux_dmabuf);
@@ -135,14 +285,13 @@ init_egl(struct client_state* cs)
         uint32_t height   = gbm_bo_get_height(bo);
 
         zwp_linux_buffer_params_v1_add(
-          params, fd, 0, 0, stride, modifier >> 32, modifier & 0xffffffff);
+          params, fd, 0, offset, stride, modifier >> 32, modifier & 0xffffffff);
 
-        wl_buffer = zwp_linux_buffer_params_v1_create_immed(
-          params, cs->wl->width, cs->wl->height, format, 0);
+        cs->wl_buffer = zwp_linux_buffer_params_v1_create_immed(
+          params, width, height, format, 0);
         zwp_linux_buffer_params_v1_destroy(params);
     }
 
-    EGLImageKHR egl_image;
     {
 
         int      fd       = gbm_bo_get_fd(bo);
@@ -187,23 +336,21 @@ init_egl(struct client_state* cs)
             printf("did not found proc address of eglCreateImageKHR\n");
             return 1;
         }
-        egl_image = eglCreateImageKHR(cs->egl_display,
-                                      EGL_NO_CONTEXT,
-                                      EGL_LINUX_DMA_BUF_EXT,
-                                      NULL,
-                                      attribs);
-        if (egl_image == EGL_NO_IMAGE_KHR) {
+        cs->egl_image = eglCreateImageKHR(cs->egl_display,
+                                          EGL_NO_CONTEXT,
+                                          EGL_LINUX_DMA_BUF_EXT,
+                                          NULL,
+                                          attribs);
+        if (cs->egl_image == EGL_NO_IMAGE_KHR) {
             printf("failed to create egl image: %x\n", eglGetError());
             return 1;
         }
         close(fd);
     }
 
-    GLuint fbo;
-    GLuint rbo;
     {
-        glGenRenderbuffers(1, &rbo);
-        glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+        glGenRenderbuffers(1, &cs->rbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, cs->rbo);
 
         PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC
         glEGLImageTargetRenderbufferStorageOE =
@@ -211,15 +358,15 @@ init_egl(struct client_state* cs)
             "glEGLImageTargetRenderbufferStorageOES");
 
         glEGLImageTargetRenderbufferStorageOE(GL_RENDERBUFFER,
-                                              (GLeglImageOES)egl_image);
+                                              (GLeglImageOES)cs->egl_image);
 
         glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
-        glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glGenFramebuffers(1, &cs->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, cs->fbo);
 
         glFramebufferRenderbuffer(
-          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cs->rbo);
 
         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
         if (status != GL_FRAMEBUFFER_COMPLETE) {
@@ -232,14 +379,6 @@ init_egl(struct client_state* cs)
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    render(cs->wl->width, cs->wl->height);
-    glFinish();
-
-    wl_surface_attach(cs->wl->wl_surface, wl_buffer, 0, 0);
-    wl_surface_damage(cs->wl->wl_surface, 0, 0, cs->wl->width, cs->wl->height);
-    wl_surface_commit(cs->wl->wl_surface);
-
     return 0;
 }
 
@@ -249,11 +388,13 @@ main()
     int ret = -1;
 
     struct client_state* cs = NULL;
-    cs                      = malloc(sizeof(*cs));
+    cs                      = calloc(1, sizeof(*cs));
     cs->wl                  = NULL;
     cs->egl_display         = NULL;
     cs->egl_context         = NULL;
     cs->egl_surface         = NULL;
+    cs->egl_image           = NULL;
+    cs->wl_buffer           = NULL;
 
     cs->wl = init_wayland();
     if (!cs->wl)
@@ -263,16 +404,38 @@ main()
         goto end;
     }
 
+    if (gl_setup())
+        goto end;
+
+    clock_t start = clock();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, cs->fbo);
+    render(cs->wl->width, cs->wl->height);
+    glFinish();
+
+    // 990 - none
+    // 9960 - glBlitFramebuffer
+    clock_t end        = clock();
+    double  time_taken = (double)(end - start) / CLOCKS_PER_SEC;
+    printf("Execution time: %lld μs\n", (long long)(time_taken * 1e6));
+
+    wl_surface_attach(cs->wl->wl_surface, cs->wl_buffer, 0, 0);
+    wl_surface_set_buffer_scale(cs->wl->wl_surface, 2);
+    wl_surface_damage(cs->wl->wl_surface, 0, 0, cs->wl->width, cs->wl->height);
+    wl_surface_commit(cs->wl->wl_surface);
+
     printf("Spawing client window\n");
 
-    while (!cs->wl->should_close) {
-        // https://wayland.freedesktop.org/docs/html/apb.html#Client-classwl__display_1a1b0d28cc0bd1a7e16854ec266d0b3c45
-        while (wl_display_prepare_read(cs->wl->wl_display) != 0)
-            wl_display_dispatch_pending(cs->wl->wl_display);
-        wl_display_flush(cs->wl->wl_display);
-
-        wl_display_read_events(cs->wl->wl_display);
+    while (wl_display_prepare_read(cs->wl->wl_display) != 0)
         wl_display_dispatch_pending(cs->wl->wl_display);
+    wl_display_flush(cs->wl->wl_display);
+
+    wl_display_read_events(cs->wl->wl_display);
+    wl_display_dispatch_pending(cs->wl->wl_display);
+    // while (!cs->wl->should_close) {
+    // }
+
+    while (wl_display_dispatch(cs->wl->wl_display) != -1) {
     }
     printf("closing..\n");
     ret = 0;

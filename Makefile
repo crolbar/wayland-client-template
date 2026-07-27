@@ -1,6 +1,6 @@
 CC     ?= gcc
 DEPS   := wayland-client gbm egl glesv2 libdrm
-SRC    := client.c client-wayland.c
+SRC    := client.c client-wayland.c image.c
 CFLAGS +=  -Wall -Wextra \
 	$(shell pkg-config --cflags $(DEPS))
 LIBS   :=  $(shell pkg-config --libs $(DEPS))

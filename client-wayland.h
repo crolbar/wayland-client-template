@@ -4,6 +4,7 @@
 #include "linux-dmabuf-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <sys/types.h>
+#include <stdbool.h>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 
