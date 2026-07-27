@@ -16,7 +16,12 @@
       buildInputs = with pkgs; [
         libglvnd # egl gl
         wayland
+        libgbm
+        libdrm
       ];
+      shellHook = ''
+        pkg-config --cflags libdrm | tr ' ' '\n' > compile_flags.txt
+      '';
     };
   };
 }

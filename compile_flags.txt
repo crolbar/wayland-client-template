@@ -1,0 +1,2 @@
+-I/nix/store/flfs8saab9nfiwhi03r7jzb5p3y0d18i-libdrm-2.4.134-dev/include
+-I/nix/store/flfs8saab9nfiwhi03r7jzb5p3y0d18i-libdrm-2.4.134-dev/include/libdrm

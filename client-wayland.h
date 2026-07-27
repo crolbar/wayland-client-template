@@ -1,21 +1,37 @@
 #pragma once
 
 #include "client.h"
+#include "linux-dmabuf-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include <sys/types.h>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
-#include <wayland-egl-core.h>
+
+struct zwp_linux_dmabuf_feedback_v1_table_entry
+{
+    uint32_t format;
+    uint32_t padding;
+    uint64_t modifier;
+};
 
 struct client_wayland_state
 {
-    struct wl_display*    wl_display;
-    struct wl_registry*   wl_registry;
-    struct wl_compositor* wl_compositor;
-    struct wl_surface*    wl_surface;
-    struct xdg_wm_base*   xdg_wm_base;
-    struct xdg_surface*   xdg_surface;
-    struct xdg_toplevel*  xdg_toplevel;
-    struct wl_egl_window* wl_egl_window;
+    struct wl_display*                   wl_display;
+    struct wl_registry*                  wl_registry;
+    struct wl_compositor*                wl_compositor;
+    struct wl_surface*                   wl_surface;
+    struct xdg_wm_base*                  xdg_wm_base;
+    struct xdg_surface*                  xdg_surface;
+    struct xdg_toplevel*                 xdg_toplevel;
+    struct wl_egl_window*                wl_egl_window;
+    struct zwp_linux_dmabuf_v1*          zwp_linux_dmabuf;
+    struct zwp_linux_dmabuf_feedback_v1* zwp_linux_dmabuf_feedback;
+
+    void*                                            table;
+    size_t                                           table_size;
+    struct zwp_linux_dmabuf_feedback_v1_table_entry* entries;
+    dev_t                                            main_device;
+    dev_t                                            tranche_target_device;
 
     int  width, height;
     bool should_close;

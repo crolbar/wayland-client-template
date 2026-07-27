@@ -1,18 +1,29 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GL/gl.h>
+#include <GLES3/gl3.h>
+#include <assert.h>
+#include <drm/drm_fourcc.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <gbm.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <wayland-egl-core.h>
+#include <string.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <wayland-client-protocol.h>
+#include <xf86drm.h>
 
 #include "client-wayland.h"
 #include "client.h"
+#include "linux-dmabuf-client-protocol.h"
 
 void
 render(int width, int height)
 {
     glViewport(0, 0, width, height);
-    glClearColor(0x66 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 1.0f);
+    glClearColor(0x06 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
@@ -68,31 +79,166 @@ init_egl(struct client_state* cs)
         return 1;
     }
 
-    cs->wl->wl_egl_window =
-      wl_egl_window_create(cs->wl->wl_surface, cs->wl->width, cs->wl->height);
-    if (!cs->wl->wl_egl_window) {
-        printf("wl_egl_window_create failed\n");
-        return 1;
-    }
-
-    cs->egl_surface =
-      eglCreateWindowSurface(cs->egl_display,
-                             config,
-                             (EGLNativeWindowType)cs->wl->wl_egl_window,
-                             NULL);
-    if (cs->egl_surface == EGL_NO_SURFACE) {
-        printf("eglCreateWindowSurface failed\n");
-        return 1;
-    }
-
     if (!eglMakeCurrent(
-          cs->egl_display, cs->egl_surface, cs->egl_surface, cs->egl_context)) {
+          cs->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, cs->egl_context)) {
         printf("eglMakeCurrent failed\n");
         return 1;
     }
-
     printf("EGL version %d.%d\n", major, minor);
     printf("GL version: %s\n", glGetString(GL_VERSION));
+
+    drmDevice* drm_dev = NULL;
+    if (drmGetDeviceFromDevId(cs->wl->main_device, 0, &drm_dev)) {
+        printf("failed getting drm device from dev_t\n");
+        return 1;
+    };
+
+    const char* node_path = NULL;
+    if (drm_dev->available_nodes & (1 << DRM_NODE_RENDER)) {
+        node_path = drm_dev->nodes[DRM_NODE_RENDER];
+    } else {
+        node_path = drm_dev->nodes[DRM_NODE_PRIMARY];
+    }
+
+    int fd = open(node_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        printf("failed opening drm device\n");
+        return 1;
+    }
+
+    struct gbm_device* gbm_dev = gbm_create_device(fd);
+    if (!gbm_dev) {
+        printf("failed creating gbm dev\n");
+        return 1;
+    }
+    struct gbm_bo* bo = gbm_bo_create(gbm_dev,
+                                      cs->wl->width,
+                                      cs->wl->height,
+                                      GBM_FORMAT_XRGB8888,
+                                      GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
+    if (!bo) {
+        printf("failed creating gbm bo\n");
+        return 1;
+    }
+
+    // dmabuf
+    struct wl_buffer* wl_buffer;
+    {
+        struct zwp_linux_buffer_params_v1* params =
+          zwp_linux_dmabuf_v1_create_params(cs->wl->zwp_linux_dmabuf);
+        int      fd       = gbm_bo_get_fd(bo);
+        uint32_t format   = gbm_bo_get_format(bo);
+        uint32_t stride   = gbm_bo_get_stride(bo);
+        uint32_t offset   = gbm_bo_get_offset(bo, 0);
+        uint64_t modifier = gbm_bo_get_modifier(bo);
+        uint32_t width    = gbm_bo_get_width(bo);
+        uint32_t height   = gbm_bo_get_height(bo);
+
+        zwp_linux_buffer_params_v1_add(
+          params, fd, 0, 0, stride, modifier >> 32, modifier & 0xffffffff);
+
+        wl_buffer = zwp_linux_buffer_params_v1_create_immed(
+          params, cs->wl->width, cs->wl->height, format, 0);
+        zwp_linux_buffer_params_v1_destroy(params);
+    }
+
+    EGLImageKHR egl_image;
+    {
+
+        int      fd       = gbm_bo_get_fd(bo);
+        uint32_t stride   = gbm_bo_get_stride(bo);
+        uint32_t offset   = gbm_bo_get_offset(bo, 0);
+        uint64_t modifier = gbm_bo_get_modifier(bo);
+        uint32_t width    = gbm_bo_get_width(bo);
+        uint32_t height   = gbm_bo_get_height(bo);
+        uint32_t format   = gbm_bo_get_format(bo);
+
+        int    i = 0;
+        EGLint attribs[32];
+
+        {
+            attribs[i++] = EGL_WIDTH;
+            attribs[i++] = width;
+            attribs[i++] = EGL_HEIGHT;
+            attribs[i++] = height;
+            attribs[i++] = EGL_LINUX_DRM_FOURCC_EXT;
+            attribs[i++] = format;
+
+            attribs[i++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+            attribs[i++] = fd;
+            attribs[i++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+            attribs[i++] = offset;
+            attribs[i++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+            attribs[i++] = stride;
+
+            if (modifier != DRM_FORMAT_MOD_INVALID) {
+                attribs[i++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+                attribs[i++] = (EGLint)(modifier & 0xFFFFFFFF);
+                attribs[i++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+                attribs[i++] = (EGLint)(modifier >> 32);
+            }
+
+            attribs[i++] = EGL_NONE;
+        }
+
+        PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR =
+          (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
+        if (!eglCreateImageKHR) {
+            printf("did not found proc address of eglCreateImageKHR\n");
+            return 1;
+        }
+        egl_image = eglCreateImageKHR(cs->egl_display,
+                                      EGL_NO_CONTEXT,
+                                      EGL_LINUX_DMA_BUF_EXT,
+                                      NULL,
+                                      attribs);
+        if (egl_image == EGL_NO_IMAGE_KHR) {
+            printf("failed to create egl image: %x\n", eglGetError());
+            return 1;
+        }
+        close(fd);
+    }
+
+    GLuint fbo;
+    GLuint rbo;
+    {
+        glGenRenderbuffers(1, &rbo);
+        glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+
+        PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC
+        glEGLImageTargetRenderbufferStorageOE =
+          (PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC)eglGetProcAddress(
+            "glEGLImageTargetRenderbufferStorageOES");
+
+        glEGLImageTargetRenderbufferStorageOE(GL_RENDERBUFFER,
+                                              (GLeglImageOES)egl_image);
+
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+
+        glFramebufferRenderbuffer(
+          GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+
+        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            printf("glCheckFramebufferStatus failed: %x, status: %x\n",
+                   glGetError(),
+                   status);
+            return 1;
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    render(cs->wl->width, cs->wl->height);
+    glFinish();
+
+    wl_surface_attach(cs->wl->wl_surface, wl_buffer, 0, 0);
+    wl_surface_damage(cs->wl->wl_surface, 0, 0, cs->wl->width, cs->wl->height);
+    wl_surface_commit(cs->wl->wl_surface);
 
     return 0;
 }
@@ -108,7 +254,6 @@ main()
     cs->egl_display         = NULL;
     cs->egl_context         = NULL;
     cs->egl_surface         = NULL;
-
 
     cs->wl = init_wayland();
     if (!cs->wl)
@@ -128,9 +273,6 @@ main()
 
         wl_display_read_events(cs->wl->wl_display);
         wl_display_dispatch_pending(cs->wl->wl_display);
-
-        render(cs->wl->width, cs->wl->height);
-        eglSwapBuffers(cs->egl_display, cs->egl_surface);
     }
     printf("closing..\n");
     ret = 0;
@@ -143,8 +285,8 @@ end:
         eglDestroySurface(cs->egl_display, cs->egl_surface);
     if (cs->egl_display)
         eglTerminate(cs->egl_display);
-    if (cs->wl->wl_egl_window)
-        wl_egl_window_destroy(cs->wl->wl_egl_window);
+    // if (cs->wl->wl_egl_window)
+    // wl_egl_window_destroy(cs->wl->wl_egl_window);
     if (cs->wl)
         free_wayland(cs->wl);
     if (cs)

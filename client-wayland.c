@@ -1,12 +1,18 @@
 #include "client-wayland.h"
 #include "client.h"
+#include "linux-dmabuf-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
-#include <wayland-egl-core.h>
 
 void
 free_wayland(struct client_wayland_state* cws)
@@ -47,6 +53,10 @@ wl_registry_global(void*               data,
     } else if (strcmp(interface, "xdg_wm_base") == 0) {
         cws->xdg_wm_base =
           wl_registry_bind(wl_registry, name, &xdg_wm_base_interface, 1);
+
+    } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
+        cws->zwp_linux_dmabuf = wl_registry_bind(
+          wl_registry, name, &zwp_linux_dmabuf_v1_interface, 5);
     }
 }
 
@@ -98,8 +108,8 @@ xdg_toplevel_configure(void*                data,
     if (width > 0 && height > 0) {
         cws->width  = width;
         cws->height = height;
-        if (cws->wl_egl_window)
-            wl_egl_window_resize(cws->wl_egl_window, width, height, 0, 0);
+        // if (cws->wl_egl_window)
+        // wl_egl_window_resize(cws->wl_egl_window, width, height, 0, 0);
     }
 }
 
@@ -128,6 +138,129 @@ xdg_toplevel_wm_capabilities(void*                data,
     (void)data, (void)xdg_toplevel, (void)capabilities;
 }
 
+static void
+print_device(const char* name, dev_t dev)
+{
+    printf("%s: major=%lul (0x%llx)\n",
+           name,
+           (unsigned long)dev,
+           (unsigned long long)dev);
+}
+
+static void
+feedback_main_device(void*                                data,
+                     struct zwp_linux_dmabuf_feedback_v1* feedback,
+                     struct wl_array*                     device)
+{
+    (void)data, (void)feedback;
+    struct client_wayland_state* cws = data;
+
+    memcpy(&cws->main_device, device->data, sizeof(dev_t));
+
+    print_device("main_device", cws->main_device);
+}
+
+static void
+feedback_format_table(void*                                data,
+                      struct zwp_linux_dmabuf_feedback_v1* feedback,
+                      int32_t                              fd,
+                      uint32_t                             size)
+{
+    (void)feedback;
+    struct client_wayland_state* cws = data;
+
+    cws->table_size = size;
+
+    cws->table = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    close(fd);
+
+    if (cws->table == MAP_FAILED) {
+        perror("mmap");
+        cws->table = NULL;
+        return;
+    }
+
+    cws->entries = cws->table;
+
+    printf("format_table: %u bytes (%zu entries)\n",
+           size,
+           size / sizeof(*cws->entries));
+}
+
+static void
+feedback_tranche_target_device(void*                                data,
+                               struct zwp_linux_dmabuf_feedback_v1* feedback,
+                               struct wl_array*                     device)
+{
+    (void)feedback;
+    struct client_wayland_state* cws = data;
+
+    memcpy(&cws->tranche_target_device, device->data, sizeof(dev_t));
+
+    print_device("tranche_target_device", cws->tranche_target_device);
+}
+
+static void
+feedback_tranche_flags(void*                                data,
+                       struct zwp_linux_dmabuf_feedback_v1* feedback,
+                       uint32_t                             flags)
+{
+    (void)data, (void)feedback;
+    printf("tranche_flags: 0x%x\n", flags);
+}
+
+static void
+feedback_tranche_formats(void*                                data,
+                         struct zwp_linux_dmabuf_feedback_v1* feedback,
+                         struct wl_array*                     indices)
+{
+    (void)feedback;
+    struct client_wayland_state* cws = data;
+
+    uint16_t* idx;
+
+    printf("formats:\n");
+
+    wl_array_for_each(idx, indices)
+    {
+        if (*idx >= cws->table_size / sizeof(*cws->entries)) {
+            printf("  invalid index %u\n", *idx);
+            continue;
+        }
+
+        struct zwp_linux_dmabuf_feedback_v1_table_entry* e =
+          &cws->entries[*idx];
+
+        printf("  index=%u format=0x%08x modifier=0x%016" PRIx64 "\n",
+               *idx,
+               e->format,
+               e->modifier);
+    }
+}
+
+static void
+feedback_tranche_done(void* data, struct zwp_linux_dmabuf_feedback_v1* feedback)
+{
+    (void)data, (void)feedback;
+}
+
+static void
+feedback_done(void* data, struct zwp_linux_dmabuf_feedback_v1* feedback)
+{
+    (void)data, (void)feedback;
+}
+
+static const struct zwp_linux_dmabuf_feedback_v1_listener feedback_listener = {
+    .done                  = feedback_done,
+    .format_table          = feedback_format_table,
+    .main_device           = feedback_main_device,
+    .tranche_done          = feedback_tranche_done,
+    .tranche_target_device = feedback_tranche_target_device,
+    .tranche_formats       = feedback_tranche_formats,
+    .tranche_flags         = feedback_tranche_flags,
+};
+
 struct client_wayland_state*
 init_wayland()
 {
@@ -135,17 +268,19 @@ init_wayland()
     cws                              = malloc(sizeof(*cws));
     if (!cws)
         goto fail;
-    cws->wl_display    = NULL;
-    cws->wl_compositor = NULL;
-    cws->wl_registry   = NULL;
-    cws->wl_compositor = NULL;
-    cws->xdg_wm_base   = NULL;
-    cws->xdg_surface   = NULL;
-    cws->xdg_toplevel  = NULL;
-    cws->wl_egl_window = NULL;
-    cws->width         = 300;
-    cws->height        = 300;
-    cws->should_close  = false;
+    cws->wl_display                = NULL;
+    cws->wl_compositor             = NULL;
+    cws->wl_registry               = NULL;
+    cws->wl_compositor             = NULL;
+    cws->xdg_wm_base               = NULL;
+    cws->xdg_surface               = NULL;
+    cws->xdg_toplevel              = NULL;
+    cws->zwp_linux_dmabuf          = NULL;
+    cws->zwp_linux_dmabuf_feedback = NULL;
+    cws->wl_egl_window             = NULL;
+    cws->width                     = 300;
+    cws->height                    = 300;
+    cws->should_close              = false;
 
     cws->wl_display = wl_display_connect(NULL);
     if (!cws->wl_display) {
@@ -162,11 +297,15 @@ init_wayland()
     wl_display_roundtrip(cws->wl_display);
 
     if (!cws->wl_compositor) {
-        printf("failed to get wl_compositor\n");
+        printf("failed to get global wl_compositor\n");
         goto fail;
     }
     if (!cws->xdg_wm_base) {
-        printf("failed to get xdg_wm_base\n");
+        printf("failed to get global xdg_wm_base\n");
+        goto fail;
+    }
+    if (!cws->zwp_linux_dmabuf) {
+        printf("failed to get global zwp_linux_dmabuf\n");
         goto fail;
     }
     xdg_wm_base_add_listener(cws->xdg_wm_base, &xdg_wm_base_listener, cws);
@@ -181,8 +320,15 @@ init_wayland()
 
     xdg_toplevel_set_title(cws->xdg_toplevel, "client-wayland");
 
+    cws->zwp_linux_dmabuf_feedback =
+      zwp_linux_dmabuf_v1_get_default_feedback(cws->zwp_linux_dmabuf);
+
+    zwp_linux_dmabuf_feedback_v1_add_listener(
+      cws->zwp_linux_dmabuf_feedback, &feedback_listener, cws);
+
     wl_surface_commit(cws->wl_surface);
 
+    wl_display_roundtrip(cws->wl_display);
     return cws;
 fail:
     free_wayland(cws);
