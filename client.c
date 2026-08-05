@@ -25,32 +25,22 @@ static GLuint program     = 0;
 static GLuint texture_loc = 0;
 static GLuint pos         = 0;
 
-static const char* vertex_shader_src = "\
-#version 300 es\n\
-precision highp float;\n\
-in vec2 pos;\n\
-out vec2 v_uv;\n\
-void main() {\n\
-    vec2 p = pos * mat2(1, 0.5, 0.5, 1);\n\
-    gl_Position = vec4(max(vec2(-1, -1), min(vec2(1, 1), p)), 0.0, 1.0);\n\
-    v_uv = (pos + 1.0) / 2.0;\n\
-}";
-
-static const char* fragment_shader_src = "\
-#version 300 es\n\
-precision highp float;\n\
-uniform sampler2D u_texture;\n\
-in vec2 v_uv;\n\
-out vec4 frag_color;\n\
-void main(){\n\
-   frag_color = texture(u_texture, v_uv);\n\
-}";
-
 static GLuint
 compile_shader(GLenum type, const char* src)
 {
+    FILE* fp = fopen(src, "rb");
+    assert(fp != NULL);
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    rewind(fp);
+    char* buffer = calloc(1, size + 1);
+    assert(buffer);
+    size_t bytesRead  = fread(buffer, 1, size, fp);
+    buffer[bytesRead] = '\0';
+    fclose(fp);
+
     GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &src, NULL);
+    glShaderSource(shader, 1, (const char* const*)(&buffer), NULL);
     glCompileShader(shader);
 
     GLint ok = 0;
@@ -62,14 +52,15 @@ compile_shader(GLenum type, const char* src)
         glDeleteShader(shader);
         return 0;
     }
+    free(buffer);
     return shader;
 }
 
 int
 gl_setup()
 {
-    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex_shader_src);
-    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment_shader_src);
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, "vs.glsl");
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, "fs.glsl");
 
     program = glCreateProgram();
     glAttachShader(program, vs);
@@ -93,11 +84,6 @@ gl_setup()
         1,  -1, // top right
         -1, 1,  // btm left
         1,  1,  // btm right
-
-        // -1, -1,  // top left
-        // 0.5,  -0.5,  // top right
-        // -0.5, 0.5, // btm left
-        // 1,  1, // btm right
     };
 
     glGenVertexArrays(1, &vao);

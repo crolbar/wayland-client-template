@@ -23,6 +23,8 @@ pro: $(PRO_OUT)
 client: $(PRO_OUT) $(SRC)
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(PRO_OUT) $(LIBS)
 
+run: client
+	./client
 clean:
 	rm -f client
 
