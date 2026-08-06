@@ -4,6 +4,8 @@
 #include "linux-dmabuf-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 #include <fcntl.h>
+#include <gbm.h>
+#include <linux/input-event-codes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,6 +59,10 @@ wl_registry_global(void*               data,
     } else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0) {
         cws->zwp_linux_dmabuf = wl_registry_bind(
           wl_registry, name, &zwp_linux_dmabuf_v1_interface, 5);
+
+    } else if (strcmp(interface, "wl_seat") == 0) {
+        cws->wl_seat =
+          wl_registry_bind(wl_registry, name, &wl_seat_interface, 9);
     }
 }
 
@@ -106,8 +112,8 @@ xdg_toplevel_configure(void*                data,
     struct client_wayland_state* cws = data;
 
     if (width > 0 && height > 0) {
-        cws->width  = width;
-        cws->height = height;
+        // cws->width  = width;
+        // cws->height = height;
         // if (cws->wl_egl_window)
         // wl_egl_window_resize(cws->wl_egl_window, width, height, 0, 0);
     }
@@ -250,7 +256,67 @@ feedback_done(void* data, struct zwp_linux_dmabuf_feedback_v1* feedback)
     (void)data, (void)feedback;
 }
 
-static const struct zwp_linux_dmabuf_feedback_v1_listener feedback_listener = {
+void
+wl_keyboard_keymap(void*               data,
+                   struct wl_keyboard* wl_keyboard,
+                   uint32_t            format,
+                   int32_t             fd,
+                   uint32_t            size)
+{
+}
+void
+wl_keyboard_enter(void*               data,
+                  struct wl_keyboard* wl_keyboard,
+                  uint32_t            serial,
+                  struct wl_surface*  surface,
+                  struct wl_array*    keys)
+{
+}
+void
+wl_keyboard_leave(void*               data,
+                  struct wl_keyboard* wl_keyboard,
+                  uint32_t            serial,
+                  struct wl_surface*  surface)
+{
+}
+
+static int t = 1;
+void
+wl_keyboard_key(void*               data,
+                struct wl_keyboard* wl_keyboard,
+                uint32_t            serial,
+                uint32_t            time,
+                uint32_t            key,
+                uint32_t            state)
+{
+    struct client_state* cs = data;
+
+    if (key == KEY_SPACE && state) {
+        t = !t;
+
+        cs->anim_direction = t + 1;
+        render_and_commit(cs);
+    }
+}
+void
+wl_keyboard_modifiers(void*               data,
+                      struct wl_keyboard* wl_keyboard,
+                      uint32_t            serial,
+                      uint32_t            mods_depressed,
+                      uint32_t            mods_latched,
+                      uint32_t            mods_locked,
+                      uint32_t            group)
+{
+}
+void
+wl_keyboard_repeat_info(void*               data,
+                        struct wl_keyboard* wl_keyboard,
+                        int32_t             rate,
+                        int32_t             delay)
+{
+}
+
+const struct zwp_linux_dmabuf_feedback_v1_listener feedback_listener = {
     .done                  = feedback_done,
     .format_table          = feedback_format_table,
     .main_device           = feedback_main_device,
@@ -311,6 +377,13 @@ init_wayland()
         printf("failed to get global zwp_linux_dmabuf\n");
         goto fail;
     }
+    if (!cws->wl_seat) {
+        printf("failed to get global wl_seat\n");
+        goto fail;
+    }
+
+    cws->wl_keyboard = wl_seat_get_keyboard(cws->wl_seat);
+
     xdg_wm_base_add_listener(cws->xdg_wm_base, &xdg_wm_base_listener, cws);
     cws->wl_surface = wl_compositor_create_surface(cws->wl_compositor);
 

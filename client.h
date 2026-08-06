@@ -17,4 +17,27 @@ struct client_state
     GLuint                       rbo;
     EGLImageKHR                  egl_image;
     struct wl_buffer*            wl_buffer;
+
+    uint64_t last_frame_time;
+    uint64_t frame_latency; // time between frames
+
+    float anim_duration; // ms
+    float anim_val;
+
+    GLuint tex;
+    GLuint vao;
+    GLuint program;
+    GLuint texture_loc;
+    GLuint anim_val_loc;
+    GLuint pos;
+
+    /*
+        0: stop
+        1: forward
+        2: backwards
+    */
+    int anim_direction;
 };
+
+void
+render_and_commit(struct client_state* cs);

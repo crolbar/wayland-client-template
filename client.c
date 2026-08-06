@@ -12,18 +12,26 @@
 #include <errno.h> // IWYU pragma: keep
 #include <fcntl.h>
 #include <gbm.h>
+#include <poll.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
+#include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
 #include <xf86drm.h>
 
-static GLuint vao         = 0;
-static GLuint program     = 0;
-static GLuint texture_loc = 0;
-static GLuint pos         = 0;
+#define REFRESH_RATE 120.0
+
+uint64_t
+time_get_now_usec()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
 
 static GLuint
 compile_shader(GLenum type, const char* src)
@@ -57,27 +65,28 @@ compile_shader(GLenum type, const char* src)
 }
 
 int
-gl_setup()
+gl_setup(struct client_state* cs)
 {
     GLuint vs = compile_shader(GL_VERTEX_SHADER, "vs.glsl");
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, "fs.glsl");
 
-    program = glCreateProgram();
-    glAttachShader(program, vs);
-    glAttachShader(program, fs);
-    glLinkProgram(program);
+    cs->program = glCreateProgram();
+    glAttachShader(cs->program, vs);
+    glAttachShader(cs->program, fs);
+    glLinkProgram(cs->program);
 
-    glDetachShader(program, vs);
-    glDetachShader(program, fs);
+    glDetachShader(cs->program, vs);
+    glDetachShader(cs->program, fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
     GLint ok;
-    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    glGetProgramiv(cs->program, GL_LINK_STATUS, &ok);
     if (ok == GL_FALSE)
         return 0;
 
-    texture_loc = glGetAttribLocation(program, "u_texture");
-    pos         = glGetAttribLocation(program, "pos");
+    cs->texture_loc  = glGetAttribLocation(cs->program, "u_texture");
+    cs->pos          = glGetAttribLocation(cs->program, "pos");
+    cs->anim_val_loc = glGetUniformLocation(cs->program, "av");
 
     const float vertices[] = {
         -1, -1, // top left
@@ -86,82 +95,21 @@ gl_setup()
         1,  1,  // btm right
     };
 
-    glGenVertexArrays(1, &vao);
-    glBindVertexArray(vao);
+    glGenVertexArrays(1, &cs->vao);
+    glBindVertexArray(cs->vao);
 
     GLuint vbo;
     glGenBuffers(1, &vbo);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
 
-    glEnableVertexAttribArray(pos);
-    glVertexAttribPointer(pos, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+    glEnableVertexAttribArray(cs->pos);
+    glVertexAttribPointer(
+      cs->pos, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
 
     glBindVertexArray(0);
 
     return 0;
-}
-
-void
-render(int width, int height)
-{
-    glViewport(0, 0, width, height);
-    glClearColor(0x06 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-
-    glUseProgram(program);
-
-    GLuint tex, fbo;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA,
-                 gimp_image.width,
-                 gimp_image.height,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 gimp_image.pixel_data);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glUniform1i(texture_loc, 0);
-
-    glBindVertexArray(vao);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glBindVertexArray(0);
-
-    // // glTexSubImage2D(GL_TEXTURE_2D,
-    // //                 0,
-    // //                 0,
-    // //                 0,
-    // //                 gimp_image.width,
-    // //                 gimp_image.height,
-    // //                 GL_RGBA,
-    // //                 GL_UNSIGNED_BYTE,
-    // //                 gimp_image.pixel_data);
-
-    // glGenFramebuffers(1, &fbo);
-    // glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    // glFramebufferTexture2D(
-    //   GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-
-    // glBlitFramebuffer(0,
-    //                   0,
-    //                   gimp_image.width,
-    //                   gimp_image.height, // src rect
-    //                   0,
-    //                   0,
-    //                   width,
-    //                   height, // dst rect (can differ = scaling!)
-    //                   GL_COLOR_BUFFER_BIT,
-    //                   GL_LINEAR);
 }
 
 int
@@ -368,6 +316,96 @@ init_egl(struct client_state* cs)
     return 0;
 }
 
+void
+render(struct client_state* cs)
+{
+    glViewport(0, 0, cs->wl->width, cs->wl->height);
+    glClearColor(0x06 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(cs->program);
+
+    if (!cs->tex)
+        glGenTextures(1, &cs->tex);
+    glBindTexture(GL_TEXTURE_2D, cs->tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glTexImage2D(GL_TEXTURE_2D,
+                 0,
+                 GL_RGBA,
+                 gimp_image.width,
+                 gimp_image.height,
+                 0,
+                 GL_RGBA,
+                 GL_UNSIGNED_BYTE,
+                 gimp_image.pixel_data);
+
+    double val = cs->anim_val;
+    if (cs->anim_direction == 2)
+        val = 1 - val;
+    glUniform1f(cs->anim_val_loc, val);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, cs->tex);
+    glUniform1i(cs->texture_loc, 0);
+
+    glBindVertexArray(cs->vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+}
+
+void
+anim(struct client_state* cs, float step)
+{
+    if (step > 0.5)
+        step = 0.02;
+
+    cs->anim_val += step;
+
+    if (cs->anim_val >= 1.0)
+        cs->anim_val = 1.0;
+
+    render_and_commit(cs);
+
+    if (cs->anim_val == 1.0) {
+        cs->anim_direction = 0;
+        cs->anim_val       = 0.0;
+    }
+}
+
+static void
+on_frame_done(void* data, struct wl_callback* wl_callback, uint32_t time)
+{
+    struct client_state* cs  = data;
+    uint64_t             now = time_get_now_usec();
+    cs->frame_latency        = now - cs->last_frame_time;
+    cs->last_frame_time      = now;
+
+    float step = 1 / (cs->anim_duration / (1000.0 / REFRESH_RATE));
+    if (cs->anim_direction)
+        anim(cs, step);
+}
+static const struct wl_callback_listener frame_listener = { .done =
+                                                              on_frame_done };
+
+void
+render_and_commit(struct client_state* cs)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, cs->fbo);
+    render(cs);
+    glFinish();
+
+    struct wl_callback* cb = wl_surface_frame(cs->wl->wl_surface);
+    wl_callback_add_listener(cb, &frame_listener, cs);
+    wl_surface_attach(cs->wl->wl_surface, cs->wl_buffer, 0, 0);
+    wl_surface_damage(cs->wl->wl_surface, 0, 0, cs->wl->width, cs->wl->height);
+    wl_surface_set_buffer_scale(cs->wl->wl_surface, 2);
+    wl_surface_commit(cs->wl->wl_surface);
+}
+
 int
 main()
 {
@@ -382,47 +420,52 @@ main()
     cs->egl_image           = NULL;
     cs->wl_buffer           = NULL;
 
+    cs->last_frame_time = 0;
+    cs->frame_latency   = 0;
+    cs->anim_duration   = 1000;
+    cs->anim_val        = 0;
+    cs->tex             = 0;
+    cs->vao             = 0;
+    cs->program         = 0;
+    cs->texture_loc     = 0;
+    cs->anim_val_loc    = 0;
+    cs->pos             = 0;
+    cs->anim_direction  = 0;
+
     cs->wl = init_wayland();
     if (!cs->wl)
         goto end;
+    wl_keyboard_add_listener(cs->wl->wl_keyboard, &wl_keyboard_listener, cs);
 
     if (init_egl(cs) != 0) {
         goto end;
     }
 
-    if (gl_setup())
+    if (gl_setup(cs))
         goto end;
 
-    clock_t start = clock();
-
-    glBindFramebuffer(GL_FRAMEBUFFER, cs->fbo);
-    render(cs->wl->width, cs->wl->height);
-    glFinish();
-
-    // 990 - none
-    // 9960 - glBlitFramebuffer
-    clock_t end        = clock();
-    double  time_taken = (double)(end - start) / CLOCKS_PER_SEC;
-    printf("Execution time: %lld μs\n", (long long)(time_taken * 1e6));
-
-    wl_surface_attach(cs->wl->wl_surface, cs->wl_buffer, 0, 0);
-    wl_surface_set_buffer_scale(cs->wl->wl_surface, 2);
-    wl_surface_damage(cs->wl->wl_surface, 0, 0, cs->wl->width, cs->wl->height);
-    wl_surface_commit(cs->wl->wl_surface);
+    render_and_commit(cs);
 
     printf("Spawing client window\n");
+    struct pollfd pfds[2];
+    pfds[0].fd     = wl_display_get_fd(cs->wl->wl_display);
+    pfds[0].events = POLLIN;
+    pfds[1].fd     = -1;
+    pfds[1].events = POLLIN;
 
-    while (wl_display_prepare_read(cs->wl->wl_display) != 0)
-        wl_display_dispatch_pending(cs->wl->wl_display);
-    wl_display_flush(cs->wl->wl_display);
+    while (!cs->wl->should_close) {
+        while (wl_display_prepare_read(cs->wl->wl_display) != 0)
+            wl_display_dispatch_pending(cs->wl->wl_display);
+        wl_display_flush(cs->wl->wl_display);
 
-    wl_display_read_events(cs->wl->wl_display);
-    wl_display_dispatch_pending(cs->wl->wl_display);
-    // while (!cs->wl->should_close) {
-    // }
+        poll(pfds, 2, -1);
 
-    while (wl_display_dispatch(cs->wl->wl_display) != -1) {
+        if (pfds[0].revents & POLLIN) {
+            wl_display_read_events(cs->wl->wl_display);
+            wl_display_dispatch_pending(cs->wl->wl_display);
+        }
     }
+
     printf("closing..\n");
     ret = 0;
 end:
